@@ -1,0 +1,11 @@
+/bin/
+/data/
+/node_modules/
+/.env
+*.prof
+coverage.out
+/test-results/
+/playwright-report/
+/secrets/
+/deploy/secrets/
+/compose.yml

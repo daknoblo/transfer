@@ -1,0 +1,61 @@
+services:
+  init-permissions:
+    image: alpine:3
+    command: ["chown", "-R", "65532:65532", "/data"]
+    volumes:
+      - transfer-data:/data
+    restart: "no"
+    network_mode: none
+
+  transfer:
+    image: ghcr.io/daknoblo/transfer:latest
+    container_name: transfer
+    restart: unless-stopped
+    depends_on:
+      init-permissions:
+        condition: service_completed_successfully
+    environment:
+      TRANSFER_ADDR: ":8080"
+      TRANSFER_DATA_DIR: /data
+      TRANSFER_PASSPHRASE_FILE: /run/secrets/transfer_passphrase
+      TRANSFER_MAX_FILE_SIZE: "5368709120"
+      TRANSFER_UPLOAD_TIMEOUT: 15m
+      TRANSFER_CLEANUP_INTERVAL: 1m
+    secrets:
+      - transfer_passphrase
+    volumes:
+      - transfer-data:/data
+    # No published ports: only Traefik can reach the app on the proxy network.
+    networks:
+      - proxy
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 40s
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "${TRAEFIK_NETWORK:-proxy}"
+      traefik.http.routers.transfer.rule: "Host(`${TRANSFER_HOST:-transfer.example.com}`)"
+      traefik.http.routers.transfer.entrypoints: websecure
+      traefik.http.routers.transfer.tls: "true"
+      # Replace with the certificate resolver configured in your Traefik.
+      traefik.http.routers.transfer.tls.certresolver: "${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      traefik.http.services.transfer.loadbalancer.server.port: "8080"
+
+volumes:
+  transfer-data:
+
+secrets:
+  transfer_passphrase:
+    # Rootful local Compose bind-mounts this file; see installation.md for UID
+    # 65532 ownership. Compose does not remap file-backed secret permissions.
+    file: "${TRANSFER_SECRET_FILE:-./secrets/transfer_passphrase}"
+
+networks:
+  proxy:
+    external: true
+    name: "${TRAEFIK_NETWORK:-proxy}"
