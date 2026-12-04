@@ -1,0 +1,142 @@
+# Architecture and encryption
+
+## Structure
+
+`cmd/transfer` loads configuration, opens the vault/store, runs expiry cleanup
+and serves HTTP. `internal/config`, `vault`, `store`, `render`, `web` and
+`version` keep responsibilities separate. The Go runtime is CGO-free, including
+`modernc.org/sqlite`; Docker cross-compiles one binary per architecture.
+
+The owner repositories' `cmd/` + `internal/`, embedded assets, `docs/`, non-root
+distroless image, version ldflags and GHCR channels are retained. The small
+single-page shell uses standard `html/template` and plain CSS instead of adding
+templ/Tailwind generation; the only JavaScript build is the committed
+CodeMirror/DOMPurify bundle. All dependencies run locally, without a CDN.
+
+SQLite stores only a random entry ID and an encrypted JSON payload. Every
+payload contains title, type, raw content, language, timestamps, expiry and
+attachment metadata. Metadata is decrypted at startup into a process-local map.
+Search examines that map, using visible text for rich HTML. Sort/list responses
+project summaries rather than returning all source contents.
+
+Each attachment is a directory named by a random 128-bit hexadecimal ID;
+encrypted upload chunks are numbered inside it. Original filenames never
+become filesystem paths. Entry IDs are independently random 128-bit values.
+
+## Key derivation and verification
+
+On the first start in an empty data directory:
+
+1. Generate a random 32-byte salt.
+2. Derive a 32-byte key using **Argon2id**, version-1 parameters fixed at
+   **64 MiB memory, 3 passes and 4 lanes**.
+3. Encrypt a known verification value with AES-256-GCM and an independent
+   random 96-bit nonce; bind it to the `vault:verification:v1` context.
+4. Persist the version, salt and verification ciphertext in `vault.json`,
+   atomically and with restrictive permissions.
+
+Every later start verifies the passphrase before opening SQLite or serving
+HTTP. A missing passphrase, wrong passphrase, corrupted header or missing header
+over an existing store fails closed. A filesystem lock rejects a second process.
+
+Metadata uses AES-256-GCM with a fresh random 96-bit nonce per update and AAD
+`entry:<id>`. This prevents undetected modification or swapping of entries.
+The key is never written to the data volume.
+
+**There is no passphrase reset or rotation in the MVP. Lost passphrase = lost
+data.** Never delete `vault.json` to “reset” an existing installation. Store its
+passphrase separately from backups. Choosing a different passphrase requires an
+explicit future migration/export, not changing an environment variable.
+
+## Bounded-memory authenticated file streams
+
+The internal stream format is versioned `TRS1`; it is not intended as a public
+interchange format. Each uploaded chunk is independently encrypted:
+
+- A fresh random 32-byte stream salt derives a per-stream key using
+  HMAC-SHA-256 of the master key and the domain-separated stream context.
+- AES-256-GCM encrypts frames of at most 1 MiB. A 96-bit nonce encodes a
+  monotonically increasing 64-bit frame counter; unique per-stream keys
+  prevent nonce reuse across chunks.
+- AAD binds every frame to the file ID, upload chunk index and final/data flag.
+  Frame lengths are bounded and authenticated by GCM's ciphertext length.
+- A mandatory authenticated empty final frame detects truncation. Reordered,
+  duplicated, swapped, modified or trailing frames are rejected.
+- Decryption withholds the last plaintext frame until the next frame/final
+  marker authenticates. A corrupt final marker therefore cannot produce a
+  successful complete-length HTTP download.
+
+Memory use for encryption/decryption is bounded to a few MiB independently of
+file size; neither upload nor download buffers a whole file. Plaintext is never
+written to application temporary files. Browser chunks are 50 MiB, under
+Cloudflare's 100-MB request limit, and each server frame is much smaller.
+
+This deliberately small framing construction has tests for corruption, ordering,
+context substitution, truncation and boundaries, but **has not undergone an
+independent cryptographic audit**. It is not end-to-end encryption: the server
+can decrypt, render Markdown and search.
+
+## Durability, resume and deletion
+
+Upload requests use an exact expected offset and chunk size. A chunk is streamed
+to a mode-0600 temporary **encrypted** file, fsynced, atomically renamed, and its
+directory fsynced before the new offset is committed in SQLite. SQLite uses
+WAL and `synchronous=FULL`. Aborted requests do not advance the offset.
+Lost responses are resolved by fetching current metadata, not appending again.
+
+Startup removes uncommitted chunks, checks for missing committed chunks and
+restores partial-upload offsets. Completed zero-byte files need no data chunks.
+An explicit completion call checks the persisted size; incomplete files cannot
+be downloaded. Completed files are immutable. Failed chunks may be resent at
+their unchanged offset, without rewriting previously acknowledged chunks.
+
+Deletion first commits an encrypted tombstone, removes attachment directories,
+then removes metadata. Failures are reported and retried by cleanup/startup;
+deleted entries never reappear in the interface. Expired entries are hidden
+on every read and physically removed by cleanup, including after downtime.
+The store serializes writes; active streamed downloads retain a read lock so
+concurrent deletion cannot remove a file halfway through a successful download.
+This intentionally favors correctness over multi-user throughput.
+
+## Rendering, source fidelity and browser security
+
+Raw code/text is stored as supplied: no trimming, newline normalization,
+indentation cleanup or formatting. The browser editor maintains original source
+separately from CodeMirror's normalized display model; unchanged and pasted
+mixed CRLF/LF/CR sequences, UTF-8 BOM, tabs and trailing spaces survive. On edits,
+new keyboard-inserted line breaks follow the source's first newline convention;
+untouched sequences remain unchanged. Source import requires valid UTF-8.
+Raw downloads/copy use original content, never highlighted HTML or line numbers.
+
+Goldmark renders GFM; Chroma highlights code; bluemonday sanitizes rendered
+output and sanitizes rich HTML **before storage**. DOMPurify also sanitizes
+pasted rich HTML before insertion into the browser DOM and re-sanitizes rendered
+HTML as defense in depth. Scripts, unsafe HTML and inline styling are removed;
+pasted media are removed and remote image loading is blocked by CSP.
+
+All JS/CSS comes from Go `embed`. Scripts are external and same-origin; there
+are no inline scripts or event handlers. CodeMirror needs a per-response nonce
+for its dynamically generated style elements and `style-src-attr 'unsafe-inline'`
+for cursor/scroll geometry. This is a narrowly documented **CSS-only**
+exception; `script-src` does not permit inline code, eval or remote hosts.
+`frame-ancestors 'none'`, `nosniff`, no-referrer, a restrictive permissions policy
+and no-store responses are set. Mutation requests require a custom header and
+reject foreign origins/cross-site fetches; CORS is not enabled.
+
+## Threat model and backups
+
+Encryption protects copied disks/volumes and offline backups without the
+passphrase. Random IDs, file/chunk counts, ciphertext sizes, filesystem
+timestamps and access patterns are not concealed. SQLite headers/schema and
+WAL structure are visible, but all sensitive payloads are ciphertext.
+
+The running server holds decrypted metadata/keys in RAM. Root access,
+process/environment access, swap, core dumps or a compromised app can reveal
+them; use host hardening and encrypted disks/swap where needed. Docker Secrets
+is a secret-delivery mechanism, not protection from the host administrator.
+TLS and **Cloudflare Access for every path** protect transport/access.
+
+Deleting data is not secure erasure on SSDs or snapshots. Old encrypted values
+may remain in SQLite free pages/WAL or backups. Back up the entire stopped data
+volume, including `vault.json`, database and blobs; keep the passphrase
+separately. Never restore only the database or only the blob directory.

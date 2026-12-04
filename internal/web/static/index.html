@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csp-nonce" content="{{.Nonce}}">
+  <meta name="description" content="Deine private, verschlüsselte Ablage für Text, Quellcode und Dateien.">
+  <title>transfer · Deine private Ablage</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/theme.js"></script>
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/">transfer<span class="brand-dot" aria-hidden="true">.</span></a>
+    <span class="private-badge"><span aria-hidden="true">●</span> Privat &amp; verschlüsselt</span>
+    <nav aria-label="Hauptnavigation">
+      <a href="/" id="nav-list">Alle Einträge</a>
+      <button id="nav-new" class="primary" type="button">+ Neuer Eintrag</button>
+    </nav>
+  </header>
+  <main>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <noscript><p class="notice error">Für Editor, Uploads und Zwischenablage benötigt Transfer JavaScript.</p></noscript>
+    <section id="list-view">
+      <div class="page-heading">
+        <div><p class="eyebrow">DEIN PERSÖNLICHER SPEICHER</p><h1>Alles an einem Ort.</h1><p class="muted">Code, Gedanken und Dateien. Sicher auf deinem Server.</p></div>
+        <div class="usage"><strong id="disk-usage">–</strong><span>auf dem Datenträger</span></div>
+      </div>
+      <div class="toolbar card">
+        <label class="search"><span class="sr-only">Einträge durchsuchen</span><input id="search" type="search" placeholder="Titel, Inhalte und Dateinamen durchsuchen …" maxlength="1024"></label>
+        <label>Sortieren nach<select id="sort"><option value="created">Erstelldatum</option><option value="expires">Ablaufdatum</option><option value="size">Größe</option><option value="type">Typ</option></select></label>
+        <label>Reihenfolge<select id="order"><option value="desc">Absteigend</option><option value="asc">Aufsteigend</option></select></label>
+      </div>
+      <div class="list-meta"><label><input id="select-all" type="checkbox"> Alle auswählen</label><span id="entry-count" class="muted">Wird geladen …</span><button id="delete-selected" type="button" class="danger secondary" disabled>Auswahl löschen</button></div>
+      <div id="entries" class="entries" aria-live="polite"></div>
+      <div id="empty" class="empty card" hidden><div class="empty-icon" aria-hidden="true">↗</div><h2>Platz für deine nächste Idee.</h2><p>Noch keine passenden Einträge. Lege Text, Code oder Dateien ab.</p><button id="empty-new" type="button" class="primary">Ersten Eintrag erstellen</button></div>
+    </section>
+
+    <section id="new-view" hidden>
+      <div class="page-heading"><div><p class="eyebrow">ETWAS ABLEGEN</p><h1>Neuer Eintrag</h1><p class="muted">Ohne Ablaufdatum bleibt dein Eintrag dauerhaft erhalten.</p></div></div>
+      <form id="create-form" class="card composer">
+        <div class="form-row"><label class="grow">Titel <span class="muted">(optional)</span><input id="title" maxlength="256" placeholder="Worum geht es?"></label><label>Format<select id="type"><option value="code">Quellcode</option><option value="markdown">Markdown</option><option value="rich">Text mit Formatierung</option><option value="text">Reiner Text</option><option value="files">Dateien</option></select></label></div>
+        <div id="source-panel">
+          <div class="editor-toolbar"><label id="language-label">Sprache<select id="language"><option value="auto">Automatisch erkennen</option></select></label><span id="language-hint" class="muted"></span><button id="import-source" class="secondary" type="button">Textdatei einlesen</button><input id="source-file" type="file" hidden></div>
+          <div id="editor" aria-label="Quelltext eingeben"></div>
+          <p class="field-help">Tabs, Einrückung, Zeilenenden und Leerzeichen bleiben erhalten. Keine automatische Formatierung.</p>
+        </div>
+        <div id="rich-panel" hidden>
+          <div id="rich-toolbar" class="editor-toolbar" role="toolbar" aria-label="Text formatieren">
+            <button type="button" data-command="bold" aria-label="Fett"><b>F</b></button>
+            <button type="button" data-command="italic" aria-label="Kursiv"><i>K</i></button>
+            <button type="button" data-command="underline" aria-label="Unterstrichen"><u>U</u></button>
+            <button type="button" data-command="formatBlock" data-value="h2">Überschrift</button>
+            <button type="button" data-command="insertUnorderedList">Liste</button>
+            <button type="button" data-command="insertOrderedList">Nummerierung</button>
+            <button type="button" data-command="formatBlock" data-value="blockquote">Zitat</button>
+            <button type="button" data-command="removeFormat">Formatierung entfernen</button>
+          </div>
+          <div id="rich-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Formatierten Text eingeben" data-placeholder="Hier schreiben oder formatierten Text aus Word oder einer Webseite einfügen …"></div>
+          <p class="field-help">Fett, Kursiv, Überschriften, Listen, Links und Tabellen bleiben erhalten. Unsichere Inhalte und eingebettete Medien werden entfernt.</p>
+        </div>
+        <div class="attachments"><h2>Dateien <span class="muted">(optional)</span></h2><label class="dropzone" id="new-dropzone"><strong>Dateien hierher ziehen</strong><span>oder zum Auswählen klicken · mehrere Dateien möglich</span><span class="muted file-limit"></span><input id="new-file-input" type="file" multiple></label><div id="queued-files" class="file-list"></div></div>
+        <div class="form-footer"><label>Ablaufdatum <span class="muted">(optional)</span><input id="expires" type="datetime-local"><span class="field-help">Leer lassen = nie löschen · lokale Zeitzone</span></label><button id="save" class="primary" type="submit">Verschlüsselt speichern</button></div>
+      </form>
+    </section>
+
+    <section id="detail-view" hidden>
+      <a class="back-link" href="/">← Alle Einträge</a>
+      <div class="page-heading"><div><p id="detail-type" class="eyebrow"></p><h1 id="detail-title"></h1><p id="detail-meta" class="muted"></p></div><button id="delete-entry" class="danger secondary" type="button">Eintrag löschen</button></div>
+      <div id="detail-content" class="card content-card">
+        <div id="copy-toolbar" class="editor-toolbar"><button id="copy-source" class="primary" type="button">Quelltext kopieren</button><button id="copy-formatted" type="button" class="secondary">Darstellung kopieren</button><button id="copy-plain" type="button" class="secondary">Nur Text kopieren</button><a id="raw-link" class="button secondary">Rohtext</a><a id="download-link" class="button secondary" download>Herunterladen</a></div>
+        <div id="rendered" class="rendered"></div>
+        <details id="source-details"><summary>Quelltext anzeigen</summary><pre id="source-preview"></pre></details>
+      </div>
+      <div class="card attachments detail-attachments"><h2>Dateien</h2><div id="detail-files" class="file-list"></div><label class="dropzone" id="detail-dropzone"><strong>Dateien hinzufügen oder Upload fortsetzen</strong><span>Für angefangene Uploads dieselben Originaldateien erneut auswählen.</span><span class="muted file-limit"></span><input id="detail-file-input" type="file" multiple></label></div>
+    </section>
+
+    <section id="upload-panel" class="card upload-panel" aria-live="polite" hidden><div><strong id="upload-title">Datei wird hochgeladen …</strong><button id="pause-upload" class="secondary" type="button">Pausieren</button></div><progress id="upload-progress" max="100" value="0">0 %</progress><p id="upload-status" class="muted"></p></section>
+  </main>
+  <footer><span>transfer {{.Version}}</span><span>Dein Server. Deine Daten. Dein Schlüssel.</span></footer>
+</body>
+</html>

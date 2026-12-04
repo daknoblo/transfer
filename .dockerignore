@@ -1,0 +1,10 @@
+.git
+.github
+node_modules
+bin
+data
+secrets
+deploy/secrets
+.env
+test-results
+playwright-report
