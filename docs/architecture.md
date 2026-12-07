@@ -81,7 +81,9 @@ can decrypt, render Markdown and search.
 Upload requests use an exact expected offset and chunk size. A chunk is streamed
 to a mode-0600 temporary **encrypted** file, fsynced, atomically renamed, and its
 directory fsynced before the new offset is committed in SQLite. SQLite uses
-WAL and `synchronous=FULL`. Aborted requests do not advance the offset.
+WAL and `synchronous=FULL`, with temporary tables/sorts in memory. All database,
+WAL and encrypted atomic temporary files stay under the data directory; no
+multipart parser writes plaintext to `/tmp`. Aborted requests do not advance the offset.
 Lost responses are resolved by fetching current metadata, not appending again.
 
 Startup removes uncommitted chunks, checks for missing committed chunks and

@@ -21,7 +21,8 @@ FROM gcr.io/distroless/static:nonroot
 WORKDIR /app
 COPY --from=builder /out/transfer /app/transfer
 COPY --from=builder --chown=65532:65532 /out/data /data
-ENV TRANSFER_ADDR=:8080 TRANSFER_DATA_DIR=/data
+ENV TRANSFER_ADDR=:8080 TRANSFER_DATA_DIR=/data \
+    TZ=Europe/Berlin TMPDIR=/data SQLITE_TMPDIR=/data
 EXPOSE 8080
 VOLUME ["/data"]
 USER 65532:65532
