@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/daknoblo/transfer/internal/config"
 	"github.com/daknoblo/transfer/internal/store"

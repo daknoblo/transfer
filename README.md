@@ -7,7 +7,7 @@
 
 **transfer** is a private, self-hosted pastebin and file drop for one person.
 It is a pure-Go, single-binary application with an entirely German interface,
-designed for Docker behind **Traefik and Cloudflare Access**.
+designed for Docker behind an **HTTPS reverse proxy and Cloudflare Access**.
 
 > [!WARNING]
 > There is deliberately **no application login** and there are no sharing links.
@@ -62,26 +62,33 @@ Open <http://localhost:8080>. Clipboard APIs work on localhost; elsewhere HTTPS
 is required. On shells without `read -p`, set the secret with your shell's
 equivalent or use `TRANSFER_PASSPHRASE_FILE`.
 
-## Docker with Traefik
+## Docker
 
 ```bash
 cp deploy/docker-compose.example.yml compose.yml
-cp .env.example .env
 umask 077
-mkdir -p secrets
-openssl rand -base64 48 > secrets/transfer_passphrase
-# Rootful Compose does not remap file-backed secret ownership.
-sudo chown 65532:65532 secrets/transfer_passphrase
-sudo chmod 0400 secrets/transfer_passphrase
+printf 'TRANSFER_PASSPHRASE=%s\n' "$(openssl rand -base64 48)" > .env
+chmod 0600 .env
 ```
 
-Back up that secret separately, then configure the domain, Traefik network and
-certificate resolver in `.env`, **enable Cloudflare Access first**, and run:
+For a new deployment only: back up the passphrase separately; never replace
+an existing passphrase. **Enable Cloudflare Access and protect the origin first.**
+The minimal Compose publishes `8080:8080`; keep it behind a Docker-aware/upstream
+firewall, or bind `127.0.0.1:8080:8080` for a same-host proxy/tunnel. Then run:
 
 ```bash
 docker compose up -d
 docker compose logs -f transfer
 ```
+
+Only the passphrase is required in `.env`. The nonroot distroless image seeds
+the fresh named data volume with UID/GID 65532 ownership; no init container is
+needed. It sets port 8080, `/data`, `TZ=Europe/Berlin` with timezone data and
+temporary-directory fallbacks under `/data`. The app defaults to 5 GiB per file,
+15-minute upload reads and one-minute cleanup. It also works with a read-only
+root, without a `/tmp` tmpfs. The one extra lifecycle line, `stop_grace_period: 40s`,
+allows the existing 30-second graceful shutdown and database close to finish.
+See the [image/app defaults](docs/configuration.md).
 
 Images are published to `ghcr.io/daknoblo/transfer`: `latest` from `main`, `dev`
 from `develop`, version tags (`X.Y.Z`, `X.Y`, also accepting `vX.Y.Z` Git tags)
@@ -89,7 +96,7 @@ and immutable `sha-…`/`sha-dev-…` build tags. Production should pin a releas
 or digest. Linux amd64 and arm64 are supported.
 
 See [installation](docs/installation.md) for Cloudflare/origin protection,
-Traefik upload timeouts, secret permissions, updates and backups.
+proxy body limits/timeouts, optional passphrase-file permissions, updates and backups.
 
 ## Development
 
@@ -99,6 +106,8 @@ npm run build                  # rebuild committed CodeMirror/DOMPurify bundle
 make check                     # gofmt check, vet, race tests, JS tests, static build
 npx playwright install chromium
 npm run test:e2e               # actual browser: clipboard, uploads, resume, CSP
+docker build -t transfer:smoke .
+node --test scripts/container-smoke.test.mjs # fresh named volumes, upload/paste, restart, read-only root
 ```
 
 Node is only needed when rebuilding assets or running browser tests, not in the
@@ -107,7 +116,7 @@ runtime image. The CI verifies that generated assets match their sources.
 ## Documentation
 
 - [Configuration](docs/configuration.md)
-- [Installation: Traefik + Cloudflare Access](docs/installation.md)
+- [Installation: Docker + Cloudflare Access](docs/installation.md)
 - [Architecture and encryption](docs/architecture.md)
 - [HTTP and resumable upload protocol](docs/api.md)
 

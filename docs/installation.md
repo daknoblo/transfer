@@ -1,10 +1,9 @@
-# Installation: Traefik + Cloudflare Access
+# Installation: Docker + Cloudflare Access
 
 ## Prerequisites and access boundary
 
 - Linux VPS, Docker Engine/Compose, amd64 (arm64 also supported).
-- Traefik with Docker provider, a `websecure` HTTPS entrypoint, an existing
-  external Docker network and a configured certificate resolver.
+- An HTTPS reverse proxy or Cloudflare Tunnel forwarding to port 8080.
 - Proxied Cloudflare DNS record and **Cloudflare Access self-hosted application**
   covering the **whole hostname and every path**, allowing only your identity.
 - Prevent access to the origin except through Cloudflare: firewall the public
@@ -15,35 +14,41 @@
 There is **no app login**, public share mode, authentication cookie or API key.
 Raw/API/download endpoints require exactly the same external Access protection
 as the UI. Do not exempt `/api`, `/raw`, `/download` or assets from Access.
-Do not publish the container's port to the internet.
+The example publishes `8080:8080` on all host interfaces. **Before starting it,
+protect this port from direct internet access.** Docker-published ports may
+bypass ordinary host firewall rules; enforce the boundary in the appropriate
+Docker-aware firewall chain or upstream VPS firewall. If the proxy/tunnel runs
+on the same host, bind `127.0.0.1:8080:8080` instead. A containerized proxy needs
+a reachable host/container address, not its own loopback.
 
 ## Compose setup
 
 Copy `deploy/docker-compose.example.yml` to your deployment directory as
-`compose.yml` and `.env.example` as `.env`. Set the domain, existing Traefik
-network name and certificate resolver. The example deliberately has no `ports`.
-
-Create a secret on the host:
+`compose.yml`. Create a private `.env` containing the passphrase:
 
 ```bash
 umask 077
-mkdir -p secrets
-openssl rand -base64 48 > secrets/transfer_passphrase
-sudo chown 65532:65532 secrets/transfer_passphrase
-sudo chmod 0400 secrets/transfer_passphrase
+printf 'TRANSFER_PASSPHRASE=%s\n' "$(openssl rand -base64 48)" > .env
+chmod 0600 .env
 ```
 
-Back it up **separately** and securely. With rootful local Compose,
-file-backed secrets are bind mounts: Compose `uid`, `gid` and `mode` declarations
-do not remap host ownership. The file must actually be readable by the runtime
-UID 65532. For rootless/user-namespace-remapped Docker, map ownership to the
-corresponding host UID instead. A permission-denied startup is an error to fix,
-not a reason to run the application as root.
+Alternatively copy `.env.example` to `.env` and fill in `TRANSFER_PASSPHRASE`.
+Back up the passphrase **separately** and securely: **lost passphrase = lost
+data**, with no reset or recovery key. Do not overwrite an existing deployment's
+`.env` with a newly generated passphrase. Environment variables are visible to
+the Docker/host administrator; keep `.env` private and out of version control.
+The required-variable expression makes Compose fail clearly if it is missing
+or empty. Avoid sharing the output of `docker compose config` without `--quiet`,
+since it includes the resolved passphrase.
 
-The one-shot `init-permissions` container owns the named data volume for
-65532:65532, following the owner's other applications. It has no network and
-exits before the app starts. For a host bind mount, create/chown that directory
-explicitly and adjust the example. Only `/data` is persistently writable.
+The image already owns `/data` as 65532:65532 and declares it as a volume.
+Docker copies this ownership into a **fresh named volume** (`transfer-data`):
+no init container or host `chown` is required. Compose also needs no
+proxy-specific labels, external network or secret mount.
+Existing volumes retain their existing contents and ownership;
+an old incorrectly owned volume must be repaired explicitly, not deleted.
+For a host bind mount, create/chown that directory for UID/GID 65532 explicitly
+(map the host UID when using rootless/user-namespace-remapped Docker).
 
 ```bash
 docker compose config --quiet
@@ -53,7 +58,30 @@ docker compose logs -f transfer
 
 The image is distroless: no shell/curl. Its embedded healthcheck invokes
 `/app/transfer -healthcheck`; health endpoint is `/healthz`. `docker compose ps`
-shows readiness. Missing/wrong secrets prevent startup before any HTTP listener.
+shows readiness. Missing/wrong passphrases prevent startup before any HTTP listener.
+
+All writable state, including encrypted upload temporary files and SQLite/WAL,
+stays under `/data`; SQLite temporary tables/sorts use memory. The image sets
+`TMPDIR`/`SQLITE_TMPDIR` to `/data`, with `TZ=Europe/Berlin` and embedded timezone
+data. The app already defaults to port 8080, 5 GiB per file, a 15-minute upload
+read timeout and one-minute cleanup; see the [defaults table](configuration.md).
+No writable root or `/tmp` tmpfs is needed: optional `read_only`, `cap_drop` and
+`no-new-privileges` hardening may be added independently, but is not required
+for normal operation. Keep the example's **40-second stop grace period**:
+the app gives active HTTP requests up to 30 seconds before closing connections,
+then closes the database. Docker's 10-second default could kill that graceful
+shutdown before it completes. Interrupted chunks remain resumable.
+
+### Optional passphrase file
+
+`TRANSFER_PASSPHRASE_FILE` remains supported instead of the environment secret.
+Remove `TRANSFER_PASSPHRASE` from the service environment and mount a secret file
+read-only, e.g. at `/run/secrets/transfer_passphrase`. With rootful local Compose,
+file-backed secrets are bind mounts: `uid`, `gid` and `mode` declarations do not
+remap host ownership. The actual file must be readable by UID 65532, for example
+host owner 65532:65532 and mode 0400 (map the host UID for rootless/user namespaces).
+Never set both passphrase variables. A permission-denied startup is an error to
+fix, not a reason to run the application as root.
 
 ## Upload limits and timeouts
 
@@ -61,31 +89,20 @@ Cloudflare's 100-MB request limit does **not** prevent a 5-GiB file: the browser
 sends exact 50-MiB PUT chunks. Upload sessions/acknowledged offsets survive app
 restarts, connection failures and browser reloads.
 
-Do not attach a Traefik buffering middleware with a limit below 50 MiB.
+Every reverse proxy must allow request bodies of at least the **50-MiB chunk
+size** advertised by `/api/config`.
 Prefer **no body-buffering middleware at all**: buffering to proxy temporary
 files could otherwise put plaintext on the proxy's disk. Disable request-body
 logging/capture and search-query logging in every proxy. If infrastructure imposes another body limit,
 allow at least 60 MiB per request; the app still enforces 50-MiB chunks.
 
-Traefik's short default entrypoint read timeout can interrupt slow uploads.
-Align the existing Traefik static configuration with the application's default
-15-minute per-chunk read limit, for example:
-
-```yaml
-entryPoints:
-  websecure:
-    address: ":443"
-    transport:
-      respondingTimeouts:
-        readTimeout: 900s
-        writeTimeout: 0s
-        idleTimeout: 900s
-```
-
-This is **Traefik static configuration**, not a container label. Adapt it to
-your installed version and global timeout policy; do not blindly replace your
-other entrypoint settings. Review backend/server forwarding timeouts and any
-additional proxy/load balancer limits too. The app has no global write timeout
+Align proxy/client/backend read timeouts with the application's default
+**15-minute per-chunk read limit** when the infrastructure allows it. Review
+write/idle/server-forwarding timeouts and other load balancer limits as well.
+Preserve the original `Host`/`Origin` relationship for same-origin mutation
+checks and support streaming PUT uploads and downloads. Configure TLS, domain
+routing and Access in the chosen proxy/Cloudflare, not in the app's Compose.
+The app has no global write timeout
 so large downloads can stream; upload read deadlines remain bounded.
 
 If Cloudflare or another proxy interrupts a request sooner, completed chunks
