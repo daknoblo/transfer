@@ -20,6 +20,10 @@ async function inspect(container) {
   return JSON.parse(await docker("inspect", container))[0];
 }
 
+function address(container) {
+  return `http://127.0.0.1:${container.NetworkSettings.Ports["8080/tcp"][0].HostPort}`;
+}
+
 async function request(base, path, method = "GET", body, extraHeaders = {}) {
   const response = await fetch(base + path, {
     method, body, headers: { ...headers, ...extraHeaders }, signal: AbortSignal.timeout(20_000),
@@ -91,7 +95,7 @@ for (const readOnly of [false, true]) {
       assert.ok(!container.HostConfig.Tmpfs || Object.keys(container.HostConfig.Tmpfs).length === 0);
       assert.ok(container.Config.Healthcheck.Test.includes("-healthcheck"));
       assert.equal(container.Mounts.find(m => m.Destination === "/data").Name, volume);
-      const base = `http://127.0.0.1:${container.NetworkSettings.Ports["8080/tcp"][0].HostPort}`;
+      let base = address(container);
       await ready(name, base);
       const settings = await (await request(base, "/api/config")).json();
       assert.equal(settings.max_file_size, 5 * 1024 ** 3);
@@ -151,6 +155,7 @@ for (const readOnly of [false, true]) {
       assert.ok(startup.time.endsWith(offset), `Berlin timezone missing: ${startup.time}`);
 
       await docker("start", name);
+      base = address(await inspect(name));
       await ready(name, base);
       assert.equal(Buffer.from(await (await request(base, `/raw/${entry.id}`)).arrayBuffer()).toString("utf8"), source);
       assert.deepEqual(Buffer.from(await (await request(base, `${uploadPath}/download`)).arrayBuffer()), data);
