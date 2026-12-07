@@ -170,7 +170,6 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
     try {
       if (mount && readOnly) {
         await mkdir(mount.dir, { mode: 0o755 });
-        await mkdir(join(mount.dir, "blobs"), { mode: 0o700 });
         await writeFile(join(mount.dir, ".lock"), "", { mode: 0o600 });
         await chown(mount.dir, "0:0", true);
       } else if (!mount) {
@@ -265,6 +264,9 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
       }).formatToParts(new Date(startup.time)).find(part => part.type === "timeZoneName").value.replace("GMT", "");
       assert.ok(startup.time.endsWith(offset), `Berlin timezone missing: ${startup.time}`);
 
+      if (mount && readOnly) {
+        await chown(mount.dir, "0:0", true);
+      }
       await docker("start", name);
       base = await address(await inspect(name));
       await ready(name, base);
