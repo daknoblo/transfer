@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, readdir, rm } from "node:fs/promises";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
@@ -14,6 +17,25 @@ const headers = { "X-Transfer-Request": "1" };
 async function docker(...args) {
   const { stdout } = await exec("docker", args, { timeout: 60_000, maxBuffer: 4 << 20 });
   return stdout.trim();
+}
+
+async function chown(path, owner, recursive = false) {
+  const args = [...(recursive ? ["-R"] : []), owner, path];
+  await exec(process.getuid() === 0 ? "chown" : "sudo",
+    process.getuid() === 0 ? args : ["-n", "chown", ...args], { timeout: 10_000 });
+}
+
+async function bindMount() {
+  const parent = await mkdtemp(join(tmpdir(), "transfer-smoke-"));
+  const dir = join(parent, "appdata");
+  await mkdir(dir, { mode: 0o755 });
+  return {
+    dir,
+    async cleanup() {
+      await chown(dir, `${process.getuid()}:${process.getgid()}`, true);
+      await rm(parent, { recursive: true });
+    },
+  };
 }
 
 async function inspect(container) {
@@ -72,29 +94,64 @@ test("Compose has one service and requires the environment passphrase", async ()
   assert.deepEqual(compose.services.transfer.environment, { TRANSFER_PASSPHRASE: passphrase });
   assert.equal(compose.secrets, undefined);
   assert.equal(compose.services.transfer.labels, undefined);
-  assert.ok(Object.values(compose.networks || {}).every(network => !network.external));
+  assert.equal(compose.services.transfer.stop_grace_period, undefined);
+  assert.deepEqual(compose.services.transfer.ports.map(port => ({
+    host_ip: port.host_ip, published: port.published, target: port.target,
+  })), [{ host_ip: "127.0.0.1", published: "8101", target: 8080 }]);
+  assert.deepEqual(compose.services.transfer.volumes.map(volume => ({
+    type: volume.type, source: volume.source, target: volume.target,
+  })), [{ type: "bind", source: resolve("deploy/appdata"), target: "/appdata" }]);
+  assert.deepEqual(Object.keys(compose.services.transfer.networks), ["docker_global"]);
+  assert.equal(compose.networks.docker_global.external, true);
+  assert.equal(compose.networks.docker_global.name, "docker_global");
 });
 
-for (const readOnly of [false, true]) {
-  test(`fresh named volume, nonroot, read_only=${readOnly}`, { timeout: 150_000 }, async () => {
+test("root-owned bind mount fails with the German ownership command before initialization", { timeout: 30_000 }, async () => {
+  const name = `transfer-smoke-${randomUUID()}`;
+  const mount = await bindMount();
+  try {
+    await chown(mount.dir, "0:0");
+    await docker("run", "--detach", "--name", name,
+      "--env", `TRANSFER_PASSPHRASE=${passphrase}`,
+      "--volume", `${mount.dir}:/appdata`, image);
+    assert.equal(await docker("wait", name), "1");
+    const logs = await docker("logs", name);
+    assert.ok(logs.includes("nicht beschreibbar"), logs);
+    assert.ok(logs.includes("mkdir -p appdata && sudo chown 65532:65532 appdata"), logs);
+    assert.deepEqual(await readdir(mount.dir), []);
+  } finally {
+    await docker("rm", "--force", name);
+    await mount.cleanup();
+  }
+});
+
+for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", false], ["named", true]]) {
+  test(`fresh ${storage} volume, nonroot, read_only=${readOnly}`, { timeout: 150_000 }, async t => {
     const name = `transfer-smoke-${randomUUID()}`;
-    const volume = `${name}-data`;
+    const mount = storage === "bind" ? await bindMount() : null;
+    const volume = mount?.dir || `${name}-data`;
     let pendingUpload;
     let uploadError;
-    await docker("volume", "create", volume);
     try {
+      if (mount) {
+        await chown(mount.dir, "65532:65532");
+      } else {
+        await docker("volume", "create", volume);
+      }
       await docker("run", "--detach", "--name", name,
         ...(readOnly ? ["--read-only"] : []),
         "--publish", "127.0.0.1::8080",
         "--env", `TRANSFER_PASSPHRASE=${passphrase}`,
-        "--volume", `${volume}:/data`, image);
+        "--volume", `${volume}:/appdata`, image);
       const container = await inspect(name);
       const initialDiff = await docker("diff", name);
       assert.equal(container.Config.User, "65532:65532");
       assert.equal(container.HostConfig.ReadonlyRootfs, readOnly);
       assert.ok(!container.HostConfig.Tmpfs || Object.keys(container.HostConfig.Tmpfs).length === 0);
       assert.ok(container.Config.Healthcheck.Test.includes("-healthcheck"));
-      assert.equal(container.Mounts.find(m => m.Destination === "/data").Name, volume);
+      const dataMount = container.Mounts.find(m => m.Destination === "/appdata");
+      assert.equal(dataMount.Type, storage === "bind" ? "bind" : "volume");
+      assert.equal(storage === "bind" ? dataMount.Source : dataMount.Name, volume);
       let base = address(container);
       await ready(name, base);
       const settings = await (await request(base, "/api/config")).json();
@@ -128,7 +185,7 @@ for (const readOnly of [false, true]) {
         let started = false;
         for (let attempt = 0; attempt < 30; attempt++) {
           assert.equal(uploadError, undefined, `stalled upload failed early: ${uploadError}`);
-          const { stdout } = await exec("docker", ["cp", `${name}:/data/blobs/${interrupted.id}`, "-"], {
+          const { stdout } = await exec("docker", ["cp", `${name}:/appdata/blobs/${interrupted.id}`, "-"], {
             encoding: "buffer", timeout: 10_000, maxBuffer: 1 << 20,
           });
           if (stdout.includes(Buffer.from(".pending-"))) {
@@ -141,14 +198,23 @@ for (const readOnly of [false, true]) {
       }
       try {
         assert.equal(await docker("diff", name), initialDiff, "application wrote outside its data volume");
-        await docker("stop", "--time", "40", name);
+        const stopping = Date.now();
+        await docker("stop", name);
+        const elapsed = Date.now() - stopping;
+        t.diagnostic(`docker stop including database close: ${elapsed}ms`);
+        assert.ok(elapsed < 8000, `shutdown including database close took ${elapsed}ms (limit 8000ms)`);
       } finally {
         pendingUpload?.destroy();
       }
       const stopped = await inspect(name);
-      assert.equal(stopped.State.ExitCode, 0, `unclean shutdown: ${await docker("logs", name)}`);
-      const startup = (await docker("logs", name)).split("\n").map(line => JSON.parse(line))
-        .find(line => line.msg === "Transfer gestartet");
+      const logs = await docker("logs", name);
+      assert.equal(stopped.State.ExitCode, 0, `unclean shutdown: ${logs}`);
+      const records = logs.split("\n").map(line => JSON.parse(line));
+      assert.ok(records.some(line => line.msg === "Transfer beendet"), `database close not confirmed: ${logs}`);
+      if (interrupted) {
+        assert.ok(records.some(line => line.msg.includes("nach 5s abgebrochen")), `upload did not reach shutdown deadline: ${logs}`);
+      }
+      const startup = records.find(line => line.msg === "Transfer gestartet");
       const offset = new Intl.DateTimeFormat("en", {
         timeZone: "Europe/Berlin", timeZoneName: "longOffset",
       }).formatToParts(new Date(startup.time)).find(part => part.type === "timeZoneName").value.replace("GMT", "");
@@ -168,12 +234,16 @@ for (const readOnly of [false, true]) {
         await json(base, `${path}/complete`, {});
         assert.deepEqual(Buffer.from(await (await request(base, `${path}/download`)).arrayBuffer()), bytes);
       }
-      await docker("stop", "--time", "40", name);
+      await docker("stop", name);
       assert.equal((await inspect(name)).State.ExitCode, 0);
     } finally {
       pendingUpload?.destroy();
       await docker("rm", "--force", name);
-      await docker("volume", "rm", volume);
+      if (mount) {
+        await mount.cleanup();
+      } else {
+        await docker("volume", "rm", volume);
+      }
     }
   });
 }

@@ -3,6 +3,8 @@
 node_modules
 bin
 data
+appdata
+deploy/appdata
 secrets
 deploy/secrets
 .env

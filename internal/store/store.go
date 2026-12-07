@@ -82,8 +82,8 @@ func NewID() (string, error) {
 }
 
 func Open(dir, passphrase string, maxFile int64) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+	if err := checkDataDir(dir); err != nil {
+		return nil, fmt.Errorf("Datenverzeichnis %q ist nicht beschreibbar; vor dem ersten Start im Compose-Verzeichnis ausführen: mkdir -p appdata && sudo chown 65532:65532 appdata (bei eigenem Datenpfad entsprechend anpassen): %w", dir, err)
 	}
 	lock := flock.New(filepath.Join(dir, ".lock"))
 	locked, err := lock.TryLock()
@@ -180,6 +180,18 @@ func Open(dir, passphrase string, maxFile int64) (*Store, error) {
 	}
 	ok = true
 	return s, nil
+}
+
+func checkDataDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".write-check-")
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.WriteString("transfer")
+	return errors.Join(writeErr, f.Close(), os.Remove(f.Name()))
 }
 
 func (s *Store) Close() error {

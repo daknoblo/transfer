@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -43,7 +44,7 @@ func main() {
 	}
 }
 
-func run(log *slog.Logger) error {
+func run(log *slog.Logger) (result error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -55,7 +56,9 @@ func run(log *slog.Logger) error {
 	cfg.Passphrase = ""
 	defer func() {
 		if err := s.Close(); err != nil {
-			log.Error("Datenbank schließen", "error", err)
+			result = errors.Join(result, fmt.Errorf("Datenbank schließen: %w", err))
+		} else {
+			log.Info("Transfer beendet")
 		}
 	}()
 	if err := s.Expire(time.Now()); err != nil {
@@ -74,22 +77,46 @@ func run(log *slog.Logger) error {
 			log.Error("Abgelaufene Einträge löschen", "error", err)
 		})
 	}()
+	var requests sync.WaitGroup
+	var admission sync.Mutex
+	stopping := false
+	serve := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		admission.Lock()
+		if stopping {
+			admission.Unlock()
+			http.Error(w, "Server wird beendet", http.StatusServiceUnavailable)
+			return
+		}
+		requests.Add(1)
+		admission.Unlock()
+		defer requests.Done()
+		handler.ServeHTTP(w, r)
+	})
 	server := &http.Server{
-		Addr: cfg.Addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
+		Addr: cfg.Addr, Handler: serve, ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10,
 	}
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		admission.Lock()
+		stopping = true
+		admission.Unlock()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
-			log.Error("HTTP-Server herunterfahren", "error", err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				log.Warn("Laufende HTTP-Anfragen nach 5s abgebrochen; Uploads können fortgesetzt werden")
+			} else {
+				log.Error("HTTP-Server herunterfahren", "error", err)
+			}
 			if err := server.Close(); err != nil {
 				log.Error("HTTP-Verbindungen schließen", "error", err)
 			}
 		}
+		// Close only interrupts sockets; handlers must finish before SQLite closes.
+		requests.Wait()
 	}()
 	log.Info("Transfer gestartet", "version", version.Version, "addr", cfg.Addr)
 	err = server.ListenAndServe()

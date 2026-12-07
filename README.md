@@ -69,25 +69,34 @@ cp deploy/docker-compose.example.yml compose.yml
 umask 077
 printf 'TRANSFER_PASSPHRASE=%s\n' "$(openssl rand -base64 48)" > .env
 chmod 0600 .env
+mkdir -p appdata && sudo chown 65532:65532 appdata
+docker network inspect docker_global >/dev/null 2>&1 || docker network create docker_global
 ```
 
 For a new deployment only: back up the passphrase separately; never replace
 an existing passphrase. **Enable Cloudflare Access and protect the origin first.**
-The minimal Compose publishes `8080:8080`; keep it behind a Docker-aware/upstream
-firewall, or bind `127.0.0.1:8080:8080` for a same-host proxy/tunnel. Then run:
+The Compose example binds the host port only to `127.0.0.1:8101`; a same-host
+proxy/tunnel can use that address. A containerized reverse proxy on the external
+`docker_global` network reaches `transfer:8080`. Use an existing network or create
+it once as above, and attach your proxy to it. Then run:
 
 ```bash
 docker compose up -d
 docker compose logs -f transfer
 ```
 
-Only the passphrase is required in `.env`. The nonroot distroless image seeds
-the fresh named data volume with UID/GID 65532 ownership; no init container is
-needed. It sets port 8080, `/data`, `TZ=Europe/Berlin` with timezone data and
-temporary-directory fallbacks under `/data`. The app defaults to 5 GiB per file,
+Only the passphrase is required in `.env`. The nonroot distroless image uses
+UID/GID 65532. **Before the first start**, create/chown the `./appdata` bind mount
+as above; Docker otherwise creates a root-owned directory that the app cannot
+write. Startup checks permissions and reports the repair command instead of
+running as root. The image sets port 8080, `/appdata`, `TZ=Europe/Berlin` with
+timezone data and temporary-directory fallbacks under `/appdata`.
+The app defaults to 5 GiB per file,
 15-minute upload reads and one-minute cleanup. It also works with a read-only
-root, without a `/tmp` tmpfs. The one extra lifecycle line, `stop_grace_period: 40s`,
-allows the existing 30-second graceful shutdown and database close to finish.
+root, without a `/tmp` tmpfs. Shutdown allows active requests five seconds,
+then interrupts remaining connections, waits for upload handlers and closes the
+database within Docker's default ten-second stop window. Interrupted uploads
+remain resumable; no `stop_grace_period` override is needed.
 See the [image/app defaults](docs/configuration.md).
 
 Images are published to `ghcr.io/daknoblo/transfer`: `latest` from `main`, `dev`
@@ -107,11 +116,13 @@ make check                     # gofmt check, vet, race tests, JS tests, static 
 npx playwright install chromium
 npm run test:e2e               # actual browser: clipboard, uploads, resume, CSP
 docker build -t transfer:smoke .
-node --test scripts/container-smoke.test.mjs # fresh named volumes, upload/paste, restart, read-only root
+node --test scripts/container-smoke.test.mjs # bind/named volumes, permissions, stop/resume, read-only root
 ```
 
 Node is only needed when rebuilding assets or running browser tests, not in the
 runtime image. The CI verifies that generated assets match their sources.
+Container smoke tests use rootful Docker and passwordless `sudo` (or run as root)
+to prepare and clean bind mounts with UID/GID 65532 ownership.
 
 ## Documentation
 

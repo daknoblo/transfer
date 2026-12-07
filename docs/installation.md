@@ -14,12 +14,10 @@
 There is **no app login**, public share mode, authentication cookie or API key.
 Raw/API/download endpoints require exactly the same external Access protection
 as the UI. Do not exempt `/api`, `/raw`, `/download` or assets from Access.
-The example publishes `8080:8080` on all host interfaces. **Before starting it,
-protect this port from direct internet access.** Docker-published ports may
-bypass ordinary host firewall rules; enforce the boundary in the appropriate
-Docker-aware firewall chain or upstream VPS firewall. If the proxy/tunnel runs
-on the same host, bind `127.0.0.1:8080:8080` instead. A containerized proxy needs
-a reachable host/container address, not its own loopback.
+The example binds the host port only to `127.0.0.1:8101`, suitable for a same-host
+proxy/tunnel. A containerized reverse proxy attached to the external
+`docker_global` network reaches the app at `transfer:8080`, not its own loopback.
+Do not expose that network or port through an unprotected proxy route.
 
 ## Compose setup
 
@@ -41,36 +39,45 @@ The required-variable expression makes Compose fail clearly if it is missing
 or empty. Avoid sharing the output of `docker compose config` without `--quiet`,
 since it includes the resolved passphrase.
 
-The image already owns `/data` as 65532:65532 and declares it as a volume.
-Docker copies this ownership into a **fresh named volume** (`transfer-data`):
-no init container or host `chown` is required. Compose also needs no
-proxy-specific labels, external network or secret mount.
-Existing volumes retain their existing contents and ownership;
-an old incorrectly owned volume must be repaired explicitly, not deleted.
-For a host bind mount, create/chown that directory for UID/GID 65532 explicitly
-(map the host UID when using rootless/user-namespace-remapped Docker).
+**Before the first start**, prepare the `./appdata` bind mount in the deployment
+directory and ensure the external proxy network exists:
 
 ```bash
+mkdir -p appdata && sudo chown 65532:65532 appdata
+docker network inspect docker_global >/dev/null 2>&1 || docker network create docker_global
 docker compose config --quiet
 docker compose up -d
 docker compose logs -f transfer
 ```
+
+The image owns `/appdata` as UID/GID 65532 and declares it as a volume, but a
+**bind mount replaces image ownership**. Docker would create a missing host
+directory as root, preventing the nonroot process from writing. Startup checks
+this before initializing data and fails with the German repair command above;
+it never starts as root or changes host permissions itself. Existing directories
+keep their ownership; repair them explicitly, never delete data to fix rights.
+Map the host UID when using rootless/user-namespace-remapped Docker.
+Attach your reverse proxy to `docker_global` separately; the example supplies
+no proxy-specific labels and needs no secret mount. A fresh named volume, if
+used instead of the bind mount, inherits the image's UID/GID 65532 ownership.
 
 The image is distroless: no shell/curl. Its embedded healthcheck invokes
 `/app/transfer -healthcheck`; health endpoint is `/healthz`. `docker compose ps`
 shows readiness. Missing/wrong passphrases prevent startup before any HTTP listener.
 
 All writable state, including encrypted upload temporary files and SQLite/WAL,
-stays under `/data`; SQLite temporary tables/sorts use memory. The image sets
-`TMPDIR`/`SQLITE_TMPDIR` to `/data`, with `TZ=Europe/Berlin` and embedded timezone
+stays under `/appdata`; SQLite temporary tables/sorts use memory. The image sets
+`TMPDIR`/`SQLITE_TMPDIR` to `/appdata`, with `TZ=Europe/Berlin` and embedded timezone
 data. The app already defaults to port 8080, 5 GiB per file, a 15-minute upload
 read timeout and one-minute cleanup; see the [defaults table](configuration.md).
 No writable root or `/tmp` tmpfs is needed: optional `read_only`, `cap_drop` and
 `no-new-privileges` hardening may be added independently, but is not required
-for normal operation. Keep the example's **40-second stop grace period**:
-the app gives active HTTP requests up to 30 seconds before closing connections,
-then closes the database. Docker's 10-second default could kill that graceful
-shutdown before it completes. Interrupted chunks remain resumable.
+for normal operation. No `stop_grace_period` override is needed: the app gives
+active HTTP requests up to **five seconds**, then closes remaining connections,
+waits for interrupted upload handlers and closes the database. This leaves
+headroom within Docker's default **ten-second** stop window; the container smoke
+test requires shutdown, including SQLite close, in less than eight seconds.
+Interrupted chunks remain resumable from the last acknowledged offset.
 
 ### Optional passphrase file
 

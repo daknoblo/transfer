@@ -25,7 +25,7 @@ type Config struct {
 func Load() (Config, error) {
 	c := Config{
 		Addr:            env("TRANSFER_ADDR", ":8080"),
-		DataDir:         env("TRANSFER_DATA_DIR", "/data"),
+		DataDir:         env("TRANSFER_DATA_DIR", "/appdata"),
 		MaxFileSize:     DefaultMaxFileSize,
 		CleanupInterval: time.Minute,
 		UploadTimeout:   15 * time.Minute,

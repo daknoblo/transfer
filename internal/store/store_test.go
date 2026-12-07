@@ -32,6 +32,32 @@ func testStore(t *testing.T) (*Store, string) {
 	return s, dir
 }
 
+func TestUnwritableDataDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	if f, err := os.CreateTemp(dir, ".permission-probe-"); err == nil {
+		f.Close()
+		os.Remove(f.Name())
+		t.Skip("user can write despite directory permissions")
+	}
+	_, err := Open(dir, "test passphrase", config.DefaultMaxFileSize)
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "nicht beschreibbar") ||
+		!strings.Contains(err.Error(), "mkdir -p appdata && sudo chown 65532:65532 appdata") {
+		t.Fatalf("expected actionable permissions error, got %v", err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("initialized an unwritable directory: %v, %v", files, err)
+	}
+}
+
 func TestExactCodeEncryptedPersistenceSearchAndExpiry(t *testing.T) {
 	s, dir := testStore(t)
 	now := time.Now().UTC()
