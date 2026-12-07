@@ -15,8 +15,8 @@ const passphrase = "container-smoke-test-only-passphrase";
 const headers = { "X-Transfer-Request": "1" };
 
 async function docker(...args) {
-  const { stdout } = await exec("docker", args, { timeout: 60_000, maxBuffer: 4 << 20 });
-  return stdout.trim();
+  const { stdout, stderr } = await exec("docker", args, { timeout: 60_000, maxBuffer: 4 << 20 });
+  return (args[0] === "logs" ? stdout + stderr : stdout).trim();
 }
 
 async function chown(path, owner, recursive = false) {
@@ -48,8 +48,12 @@ async function assertAppUser(container) {
   assert.deepEqual({ uid, gid, args }, { uid: "65532", gid: "65532", args: ["/app/transfer"] });
 }
 
-function address(container) {
-  return `http://127.0.0.1:${container.NetworkSettings.Ports["8080/tcp"][0].HostPort}`;
+async function address(container) {
+  const port = container.NetworkSettings.Ports["8080/tcp"]?.[0]?.HostPort;
+  if (!port) {
+    assert.fail(`container exited before publishing its port: ${await docker("logs", container.Id)}`);
+  }
+  return `http://127.0.0.1:${port}`;
 }
 
 async function request(base, path, method = "GET", body, extraHeaders = {}) {
@@ -143,7 +147,7 @@ test("explicit nonroot user starts without changing a writable mount", { timeout
       "--publish", "127.0.0.1::8080",
       "--env", `TRANSFER_PASSPHRASE=${passphrase}`,
       "--volume", `${mount.dir}:/appdata`, image);
-    const base = address(await inspect(name));
+    const base = await address(await inspect(name));
     await ready(name, base);
     await assertAppUser(name);
     await json(base, "/api/entries", { type: "text", content: "explicit nonroot user" });
@@ -187,7 +191,7 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
       const dataMount = container.Mounts.find(m => m.Destination === "/appdata");
       assert.equal(dataMount.Type, storage === "bind" ? "bind" : "volume");
       assert.equal(storage === "bind" ? dataMount.Source : dataMount.Name, volume);
-      let base = address(container);
+      let base = await address(container);
       await ready(name, base);
       await assertAppUser(name);
       if (mount) {
@@ -262,7 +266,7 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
       assert.ok(startup.time.endsWith(offset), `Berlin timezone missing: ${startup.time}`);
 
       await docker("start", name);
-      base = address(await inspect(name));
+      base = await address(await inspect(name));
       await ready(name, base);
       assert.equal(Buffer.from(await (await request(base, `/raw/${entry.id}`)).arrayBuffer()).toString("utf8"), source);
       assert.deepEqual(Buffer.from(await (await request(base, `${uploadPath}/download`)).arrayBuffer()), data);
