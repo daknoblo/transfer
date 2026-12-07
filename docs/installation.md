@@ -39,30 +39,37 @@ The required-variable expression makes Compose fail clearly if it is missing
 or empty. Avoid sharing the output of `docker compose config` without `--quiet`,
 since it includes the resolved passphrase.
 
-**Before the first start**, prepare the `./appdata` bind mount in the deployment
-directory and ensure the external proxy network exists:
+Ensure the external proxy network exists, then start Compose.
+**No manual creation or ownership changes are needed for `./appdata`.**
 
 ```bash
-mkdir -p appdata && sudo chown 65532:65532 appdata
 docker network inspect docker_global >/dev/null 2>&1 || docker network create docker_global
 docker compose config --quiet
 docker compose up -d
 docker compose logs -f transfer
 ```
 
-The image owns `/appdata` as UID/GID 65532 and declares it as a volume, but a
-**bind mount replaces image ownership**. Docker would create a missing host
-directory as root, preventing the nonroot process from writing. Startup checks
-this before initializing data and fails with the German repair command above;
-it never starts as root or changes host permissions itself. Existing directories
-keep their ownership; repair them explicitly, never delete data to fix rights.
-Map the host UID when using rootless/user-namespace-remapped Docker.
+Docker creates a missing bind-mount directory as root. The image therefore starts
+the small Go `/container-init` as root: it creates the configured data directory
+if needed, recursively assigns UID/GID 65532 and sets directories to 0700 and
+regular files to 0600. It uses rooted filesystem operations, refuses symlinks,
+hard-linked files and special files, and never follows links while preparing data.
+It then clears supplementary groups, sets GID and UID to 65532 and uses `exec`
+to replace itself with `/app/transfer`. The app is the nonroot PID 1; there is no
+root server, shell or long-running init process.
+
+An explicit nonroot `user:` bypasses mount preparation and preserves that
+identity; in that optional mode, provide a directory already writable by the
+chosen UID. The app still checks writability and reports configuration errors.
+Do not delete data to fix an ownership or unsafe-file startup error.
 Attach your reverse proxy to `docker_global` separately; the example supplies
-no proxy-specific labels and needs no secret mount. A fresh named volume, if
-used instead of the bind mount, inherits the image's UID/GID 65532 ownership.
+no proxy-specific labels and needs no secret mount. Named volumes work with
+the same automatic preparation.
 
 The image is distroless: no shell/curl. Its embedded healthcheck invokes
-`/app/transfer -healthcheck`; health endpoint is `/healthz`. `docker compose ps`
+`/container-init -healthcheck`, which drops privileges without walking or changing
+the running server's data and executes the app's local HTTP probe.
+The health endpoint is `/healthz`. `docker compose ps`
 shows readiness. Missing/wrong passphrases prevent startup before any HTTP listener.
 
 All writable state, including encrypted upload temporary files and SQLite/WAL,
@@ -70,9 +77,11 @@ stays under `/appdata`; SQLite temporary tables/sorts use memory. The image sets
 `TMPDIR`/`SQLITE_TMPDIR` to `/appdata`, with `TZ=Europe/Berlin` and embedded timezone
 data. The app already defaults to port 8080, 5 GiB per file, a 15-minute upload
 read timeout and one-minute cleanup; see the [defaults table](configuration.md).
-No writable root or `/tmp` tmpfs is needed: optional `read_only`, `cap_drop` and
-`no-new-privileges` hardening may be added independently, but is not required
-for normal operation. No `stop_grace_period` override is needed: the app gives
+No writable root or `/tmp` tmpfs is needed: optional `read_only` and
+`no-new-privileges` hardening work with the writable data mount. Do not drop
+`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID` or `SETGID` from the default root init; dropping all
+capabilities requires an explicit nonroot `user:` and an already writable mount.
+No `stop_grace_period` override is needed: the app gives
 active HTTP requests up to **five seconds**, then closes remaining connections,
 waits for interrupted upload handlers and closes the database. This leaves
 headroom within Docker's default **ten-second** stop window; the container smoke

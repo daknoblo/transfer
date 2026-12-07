@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, readdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -28,11 +28,10 @@ async function chown(path, owner, recursive = false) {
 async function bindMount() {
   const parent = await mkdtemp(join(tmpdir(), "transfer-smoke-"));
   const dir = join(parent, "appdata");
-  await mkdir(dir, { mode: 0o755 });
   return {
     dir,
     async cleanup() {
-      await chown(dir, `${process.getuid()}:${process.getgid()}`, true);
+      await chown(parent, `${process.getuid()}:${process.getgid()}`, true);
       await rm(parent, { recursive: true });
     },
   };
@@ -40,6 +39,13 @@ async function bindMount() {
 
 async function inspect(container) {
   return JSON.parse(await docker("inspect", container))[0];
+}
+
+async function assertAppUser(container) {
+  const rows = (await docker("top", container, "-eo", "pid,uid,gid,args")).split("\n").slice(1);
+  assert.equal(rows.length, 1, `expected the app to replace container-init: ${rows}`);
+  const [, uid, gid, ...args] = rows[0].trim().split(/\s+/);
+  assert.deepEqual({ uid, gid, args }, { uid: "65532", gid: "65532", args: ["/app/transfer"] });
 }
 
 function address(container) {
@@ -70,7 +76,7 @@ async function ready(container, base) {
     try {
       const response = await fetch(base + "/healthz", { signal: AbortSignal.timeout(1000) });
       if (response.status === 204) {
-        await docker("exec", container, "/app/transfer", "-healthcheck");
+        await docker("exec", container, "/container-init", "-healthcheck");
         return;
       }
     } catch (error) {
@@ -106,19 +112,44 @@ test("Compose has one service and requires the environment passphrase", async ()
   assert.equal(compose.networks.docker_global.name, "docker_global");
 });
 
-test("root-owned bind mount fails with the German ownership command before initialization", { timeout: 30_000 }, async () => {
+test("explicit nonroot user skips initialization and reports an unwritable bind mount", { timeout: 30_000 }, async () => {
   const name = `transfer-smoke-${randomUUID()}`;
   const mount = await bindMount();
   try {
+    await mkdir(mount.dir, { mode: 0o755 });
     await chown(mount.dir, "0:0");
-    await docker("run", "--detach", "--name", name,
+    await docker("run", "--detach", "--name", name, "--user", "65532:65532",
       "--env", `TRANSFER_PASSPHRASE=${passphrase}`,
       "--volume", `${mount.dir}:/appdata`, image);
     assert.equal(await docker("wait", name), "1");
     const logs = await docker("logs", name);
     assert.ok(logs.includes("nicht beschreibbar"), logs);
-    assert.ok(logs.includes("mkdir -p appdata && sudo chown 65532:65532 appdata"), logs);
+    assert.ok(logs.includes("Mount und Berechtigungen prüfen"), logs);
     assert.deepEqual(await readdir(mount.dir), []);
+    assert.equal((await stat(mount.dir)).uid, 0, "nonroot init changed mount ownership");
+  } finally {
+    await docker("rm", "--force", name);
+    await mount.cleanup();
+  }
+});
+
+test("explicit nonroot user starts without changing a writable mount", { timeout: 30_000 }, async () => {
+  const name = `transfer-smoke-${randomUUID()}`;
+  const mount = await bindMount();
+  try {
+    await mkdir(mount.dir, { mode: 0o755 });
+    await chown(mount.dir, "65532:65532");
+    await docker("run", "--detach", "--name", name, "--user", "65532:65532", "--read-only",
+      "--publish", "127.0.0.1::8080",
+      "--env", `TRANSFER_PASSPHRASE=${passphrase}`,
+      "--volume", `${mount.dir}:/appdata`, image);
+    const base = address(await inspect(name));
+    await ready(name, base);
+    await assertAppUser(name);
+    await json(base, "/api/entries", { type: "text", content: "explicit nonroot user" });
+    assert.equal((await stat(mount.dir)).mode & 0o777, 0o755, "nonroot init changed mount mode");
+    await docker("stop", name);
+    assert.equal((await inspect(name)).State.ExitCode, 0);
   } finally {
     await docker("rm", "--force", name);
     await mount.cleanup();
@@ -133,9 +164,12 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
     let pendingUpload;
     let uploadError;
     try {
-      if (mount) {
-        await chown(mount.dir, "65532:65532");
-      } else {
+      if (mount && readOnly) {
+        await mkdir(mount.dir, { mode: 0o755 });
+        await mkdir(join(mount.dir, "blobs"), { mode: 0o700 });
+        await writeFile(join(mount.dir, ".lock"), "", { mode: 0o600 });
+        await chown(mount.dir, "0:0", true);
+      } else if (!mount) {
         await docker("volume", "create", volume);
       }
       await docker("run", "--detach", "--name", name,
@@ -145,15 +179,22 @@ for (const [storage, readOnly] of [["bind", false], ["bind", true], ["named", fa
         "--volume", `${volume}:/appdata`, image);
       const container = await inspect(name);
       const initialDiff = await docker("diff", name);
-      assert.equal(container.Config.User, "65532:65532");
+      assert.equal(container.Config.User, "0:0");
+      assert.deepEqual(container.Config.Entrypoint, ["/container-init"]);
       assert.equal(container.HostConfig.ReadonlyRootfs, readOnly);
       assert.ok(!container.HostConfig.Tmpfs || Object.keys(container.HostConfig.Tmpfs).length === 0);
-      assert.ok(container.Config.Healthcheck.Test.includes("-healthcheck"));
+      assert.deepEqual(container.Config.Healthcheck.Test, ["CMD", "/container-init", "-healthcheck"]);
       const dataMount = container.Mounts.find(m => m.Destination === "/appdata");
       assert.equal(dataMount.Type, storage === "bind" ? "bind" : "volume");
       assert.equal(storage === "bind" ? dataMount.Source : dataMount.Name, volume);
       let base = address(container);
       await ready(name, base);
+      await assertAppUser(name);
+      if (mount) {
+        const info = await stat(mount.dir);
+        assert.deepEqual({ uid: info.uid, gid: info.gid, mode: info.mode & 0o777 },
+          { uid: 65532, gid: 65532, mode: 0o700 });
+      }
       const settings = await (await request(base, "/api/config")).json();
       assert.equal(settings.max_file_size, 5 * 1024 ** 3);
       assert.equal(settings.chunk_size, 50 * 1024 ** 2);

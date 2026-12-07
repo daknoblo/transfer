@@ -10,7 +10,7 @@ mode. The Compose example sets only the required passphrase from `.env`.
 | `TRANSFER_PASSPHRASE` | required unless `_FILE` is set | unset | Nonempty secret used to derive the encryption key. Prefer a long, unique random passphrase. |
 | `TRANSFER_PASSPHRASE_FILE` | unset | unset | Optionally read the passphrase from a UTF-8 file, e.g. `/run/secrets/transfer_passphrase`. One trailing LF or CRLF is removed; other whitespace is significant. Cannot be combined with `TRANSFER_PASSPHRASE`. |
 | `TRANSFER_ADDR` | `:8080` | `:8080` | HTTP listen address. Use `127.0.0.1:8080` when running the binary locally. Published Docker ports need separate host-level access protection. |
-| `TRANSFER_DATA_DIR` | `/appdata` | `/appdata` | Persistent writable directory, owned by UID/GID 65532 in Docker. Prepare bind-mount ownership before startup. Only one process may use it at a time. |
+| `TRANSFER_DATA_DIR` | `/appdata` | `/appdata` | Persistent writable directory, prepared automatically for UID/GID 65532 by the image's init. Only one process may use it at a time. |
 | `TRANSFER_MAX_FILE_SIZE` | `5368709120` | app default | Maximum bytes **per file** (5 GiB). Positive integer, maximum 1 TiB. |
 | `TRANSFER_UPLOAD_TIMEOUT` | `15m` | app default | Maximum read duration of one upload request; minimum `1s`. Align proxy timeouts. |
 | `TRANSFER_CLEANUP_INTERVAL` | `1m` | app default | Interval for deletion of expired entries; minimum `1s`. Expired entries become inaccessible immediately and are also removed at startup. |
@@ -28,11 +28,15 @@ Changing retention configuration does not silently remove permanent entries.
 The expiry picker uses the browser's local timezone and transmits an absolute
 UTC timestamp; display follows the browser's locale/timezone.
 
-The image runs as nonroot UID/GID 65532. The Compose bind mount `./appdata`
-must first be prepared with `mkdir -p appdata && sudo chown 65532:65532 appdata`;
-bind mounts do not inherit image ownership. Startup tests writability and fails
-with that command if it cannot write; it never starts as root. Fresh named
-volumes still inherit the ownership of `/appdata`. The image writes only
+The image starts `/container-init` as root to prepare `TRANSFER_DATA_DIR`
+automatically, including Docker-created bind mounts and named volumes.
+It recursively sets UID/GID 65532, mode 0700 for directories and 0600 for regular
+files; symlinks, hard links and special files are rejected without following them.
+It clears supplementary groups, sets GID/UID 65532 and replaces itself with the
+nonroot app. No manual directory creation or ownership commands are needed.
+An explicit nonroot `user:` skips preparation and preserves that UID/GID, so its
+mount must already be writable; an unwritable directory still fails startup clearly.
+The image writes only
 under `/appdata` and works with an optional read-only root filesystem, without
 a `/tmp` tmpfs. Uploads do not use multipart parsing: their encrypted atomic
 temporary files live beside the destination chunks and are recovered at startup.
@@ -51,4 +55,5 @@ queries, passphrases, titles and filenames.
 
 `transfer -version` prints linker-supplied version/commit/date.
 `transfer -healthcheck` checks the local `/healthz` endpoint without loading the
-passphrase or opening the database. Docker uses it automatically.
+passphrase or opening the database. Docker invokes it through `/container-init`,
+which only drops privileges for probes and leaves the live data directory alone.

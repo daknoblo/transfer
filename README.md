@@ -39,7 +39,7 @@ designed for Docker behind an **HTTPS reverse proxy and Cloudflare Access**.
   size or type; single/bulk deletion and actual on-disk storage usage.
 - Embedded, self-hosted JS/CSS, no CDN or external runtime services.
   Strict script CSP, same-origin mutation protection, security headers,
-  validated random IDs and non-root distroless Docker image.
+  validated random IDs and a distroless Docker image with a non-root app.
 
 > [!IMPORTANT]
 > **Lost passphrase = lost data.** There is no recovery key or reset procedure.
@@ -69,7 +69,6 @@ cp deploy/docker-compose.example.yml compose.yml
 umask 077
 printf 'TRANSFER_PASSPHRASE=%s\n' "$(openssl rand -base64 48)" > .env
 chmod 0600 .env
-mkdir -p appdata && sudo chown 65532:65532 appdata
 docker network inspect docker_global >/dev/null 2>&1 || docker network create docker_global
 ```
 
@@ -85,11 +84,14 @@ docker compose up -d
 docker compose logs -f transfer
 ```
 
-Only the passphrase is required in `.env`. The nonroot distroless image uses
-UID/GID 65532. **Before the first start**, create/chown the `./appdata` bind mount
-as above; Docker otherwise creates a root-owned directory that the app cannot
-write. Startup checks permissions and reports the repair command instead of
-running as root. The image sets port 8080, `/appdata`, `TZ=Europe/Berlin` with
+Only the passphrase is required in `.env`. **No manual directory creation or
+ownership changes are needed** for `./appdata`: Docker creates the bind-mount
+directory, and the image's small Go `/container-init` starts as root, prepares
+the data directory and its contents, then clears supplementary groups, drops
+to UID/GID 65532 and replaces itself with the app. Directories use mode 0700,
+files 0600; symlinks, hard links and special files are rejected.
+The app never serves as root. An explicit nonroot `user:` skips preparation
+and requires an already writable mount. The image sets port 8080, `/appdata`, `TZ=Europe/Berlin` with
 timezone data and temporary-directory fallbacks under `/appdata`.
 The app defaults to 5 GiB per file,
 15-minute upload reads and one-minute cleanup. It also works with a read-only
@@ -122,7 +124,8 @@ node --test scripts/container-smoke.test.mjs # bind/named volumes, permissions, 
 Node is only needed when rebuilding assets or running browser tests, not in the
 runtime image. The CI verifies that generated assets match their sources.
 Container smoke tests use rootful Docker and passwordless `sudo` (or run as root)
-to prepare and clean bind mounts with UID/GID 65532 ownership.
+for deliberately misowned fixtures and cleanup; deployment needs no host
+permission commands.
 
 ## Documentation
 

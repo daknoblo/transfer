@@ -49,7 +49,7 @@ func TestUnwritableDataDir(t *testing.T) {
 	}
 	_, err := Open(dir, "test passphrase", config.DefaultMaxFileSize)
 	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "nicht beschreibbar") ||
-		!strings.Contains(err.Error(), "mkdir -p appdata && sudo chown 65532:65532 appdata") {
+		!strings.Contains(err.Error(), "Mount und Berechtigungen prüfen") {
 		t.Fatalf("expected actionable permissions error, got %v", err)
 	}
 	files, err := os.ReadDir(dir)

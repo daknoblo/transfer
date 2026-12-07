@@ -12,20 +12,23 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    export CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH; \
+    go build -trimpath \
     -ldflags="-s -w -X github.com/daknoblo/transfer/internal/version.Version=${VERSION} -X github.com/daknoblo/transfer/internal/version.Commit=${COMMIT} -X github.com/daknoblo/transfer/internal/version.Date=${DATE}" \
-    -o /out/transfer ./cmd/transfer
-RUN mkdir -p /out/appdata
+    -o /out/transfer ./cmd/transfer && \
+    go build -trimpath -ldflags="-s -w" -o /out/container-init ./cmd/container-init
+RUN mkdir -m 0700 /out/appdata
 
 FROM gcr.io/distroless/static:nonroot
 WORKDIR /app
 COPY --from=builder /out/transfer /app/transfer
+COPY --from=builder /out/container-init /container-init
 COPY --from=builder --chown=65532:65532 /out/appdata /appdata
 ENV TRANSFER_ADDR=:8080 TRANSFER_DATA_DIR=/appdata \
     TZ=Europe/Berlin TMPDIR=/appdata SQLITE_TMPDIR=/appdata
 EXPOSE 8080
 VOLUME ["/appdata"]
-USER 65532:65532
+USER 0:0
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["/app/transfer", "-healthcheck"]
-ENTRYPOINT ["/app/transfer"]
+    CMD ["/container-init", "-healthcheck"]
+ENTRYPOINT ["/container-init"]

@@ -5,10 +5,14 @@
 `cmd/transfer` loads configuration, opens the vault/store, runs expiry cleanup
 and serves HTTP. `internal/config`, `vault`, `store`, `render`, `web` and
 `version` keep responsibilities separate. The Go runtime is CGO-free, including
-`modernc.org/sqlite`; Docker cross-compiles one binary per architecture.
+`modernc.org/sqlite`; Docker cross-compiles the app and the small `container-init`
+binary per architecture. The init prepares data-mount ownership as root, rejects
+links and special files, then clears groups, drops to UID/GID 65532 and uses
+`exec` to make the nonroot app PID 1. An explicit nonroot container user bypasses
+preparation.
 
-The owner repositories' `cmd/` + `internal/`, embedded assets, `docs/`, non-root
-distroless image, version ldflags and GHCR channels are retained. The small
+The owner repositories' `cmd/` + `internal/`, embedded assets, `docs/`, distroless
+runtime with a non-root app, version ldflags and GHCR channels are retained. The small
 single-page shell uses standard `html/template` and plain CSS instead of adding
 templ/Tailwind generation; the only JavaScript build is the committed
 CodeMirror/DOMPurify bundle. All dependencies run locally, without a CDN.
