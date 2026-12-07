@@ -1,5 +1,7 @@
 /bin/
 /data/
+/appdata/
+/deploy/appdata/
 /node_modules/
 /.env
 *.prof

@@ -10,12 +10,12 @@ mode. The Compose example sets only the required passphrase from `.env`.
 | `TRANSFER_PASSPHRASE` | required unless `_FILE` is set | unset | Nonempty secret used to derive the encryption key. Prefer a long, unique random passphrase. |
 | `TRANSFER_PASSPHRASE_FILE` | unset | unset | Optionally read the passphrase from a UTF-8 file, e.g. `/run/secrets/transfer_passphrase`. One trailing LF or CRLF is removed; other whitespace is significant. Cannot be combined with `TRANSFER_PASSPHRASE`. |
 | `TRANSFER_ADDR` | `:8080` | `:8080` | HTTP listen address. Use `127.0.0.1:8080` when running the binary locally. Published Docker ports need separate host-level access protection. |
-| `TRANSFER_DATA_DIR` | `/data` | `/data` | Persistent writable directory, owned by UID/GID 65532 in Docker. Only one process may use it at a time. |
+| `TRANSFER_DATA_DIR` | `/appdata` | `/appdata` | Persistent writable directory, prepared automatically for UID/GID 65532 by the image's init. Only one process may use it at a time. |
 | `TRANSFER_MAX_FILE_SIZE` | `5368709120` | app default | Maximum bytes **per file** (5 GiB). Positive integer, maximum 1 TiB. |
 | `TRANSFER_UPLOAD_TIMEOUT` | `15m` | app default | Maximum read duration of one upload request; minimum `1s`. Align proxy timeouts. |
 | `TRANSFER_CLEANUP_INTERVAL` | `1m` | app default | Interval for deletion of expired entries; minimum `1s`. Expired entries become inaccessible immediately and are also removed at startup. |
 | `TZ` | system timezone | `Europe/Berlin` | Server/log timezone; IANA timezone data is embedded in the binary. Does not change browser-local date display. |
-| `TMPDIR`, `SQLITE_TMPDIR` | system defaults | `/data` | Keep fallback temporary files inside the writable volume. Override together with a custom `TRANSFER_DATA_DIR`; SQLite temporary tables/sorts use memory. |
+| `TMPDIR`, `SQLITE_TMPDIR` | system defaults | `/appdata` | Keep fallback temporary files inside the writable volume. Override together with a custom `TRANSFER_DATA_DIR`; SQLite temporary tables/sorts use memory. |
 
 Fixed protocol limits: 50 MiB per upload chunk, 10 MiB UTF-8 text per entry,
 1024 bytes per title/filename (the title form conservatively allows 256
@@ -28,18 +28,25 @@ Changing retention configuration does not silently remove permanent entries.
 The expiry picker uses the browser's local timezone and transmits an absolute
 UTC timestamp; display follows the browser's locale/timezone.
 
-The image runs as nonroot UID/GID 65532 and seeds fresh named volumes with the
-ownership of `/data`; no permission-init service is needed. It writes only
-under `/data` and works with an optional read-only root filesystem, without
+The image starts `/container-init` as root to prepare `TRANSFER_DATA_DIR`
+automatically, including Docker-created bind mounts and named volumes.
+It recursively sets UID/GID 65532, mode 0700 for directories and 0600 for regular
+files; symlinks, hard links and special files are rejected without following them.
+It clears supplementary groups, sets GID/UID 65532 and replaces itself with the
+nonroot app. No manual directory creation or ownership commands are needed.
+An explicit nonroot `user:` skips preparation and preserves that UID/GID, so its
+mount must already be writable; an unwritable directory still fails startup clearly.
+The image writes only
+under `/appdata` and works with an optional read-only root filesystem, without
 a `/tmp` tmpfs. Uploads do not use multipart parsing: their encrypted atomic
 temporary files live beside the destination chunks and are recovered at startup.
-SQLite database/WAL files also live under `/data`.
+SQLite database/WAL files also live under `/appdata`.
 
-`stop_grace_period: 40s` is the only non-default lifecycle setting in Compose.
-It lets the existing 30-second graceful HTTP shutdown finish and close SQLite
-before Docker would send SIGKILL; Docker's default 10 seconds is too short.
-At the HTTP deadline, connections close; incomplete chunks do not advance the
-saved offset and can be resent. This runtime setting cannot be baked into an image.
+The HTTP shutdown deadline is five seconds. At the deadline, connections close;
+the app waits for handlers to finish before closing SQLite. Incomplete chunks
+do not advance the saved offset and can be resent. No Compose
+`stop_grace_period` override is needed: the container smoke test verifies shutdown
+and database close in less than eight seconds, within Docker's default ten seconds.
 
 `CF-Connecting-IP` is parsed as an IP address for HTTP logs only, with the direct
 remote address as fallback. It is never authentication, authorization, a
@@ -48,4 +55,5 @@ queries, passphrases, titles and filenames.
 
 `transfer -version` prints linker-supplied version/commit/date.
 `transfer -healthcheck` checks the local `/healthz` endpoint without loading the
-passphrase or opening the database. Docker uses it automatically.
+passphrase or opening the database. Docker invokes it through `/container-init`,
+which only drops privileges for probes and leaves the live data directory alone.

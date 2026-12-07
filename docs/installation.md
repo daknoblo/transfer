@@ -14,12 +14,10 @@
 There is **no app login**, public share mode, authentication cookie or API key.
 Raw/API/download endpoints require exactly the same external Access protection
 as the UI. Do not exempt `/api`, `/raw`, `/download` or assets from Access.
-The example publishes `8080:8080` on all host interfaces. **Before starting it,
-protect this port from direct internet access.** Docker-published ports may
-bypass ordinary host firewall rules; enforce the boundary in the appropriate
-Docker-aware firewall chain or upstream VPS firewall. If the proxy/tunnel runs
-on the same host, bind `127.0.0.1:8080:8080` instead. A containerized proxy needs
-a reachable host/container address, not its own loopback.
+The example binds the host port only to `127.0.0.1:8101`, suitable for a same-host
+proxy/tunnel. A containerized reverse proxy attached to the external
+`docker_global` network reaches the app at `transfer:8080`, not its own loopback.
+Do not expose that network or port through an unprotected proxy route.
 
 ## Compose setup
 
@@ -41,36 +39,54 @@ The required-variable expression makes Compose fail clearly if it is missing
 or empty. Avoid sharing the output of `docker compose config` without `--quiet`,
 since it includes the resolved passphrase.
 
-The image already owns `/data` as 65532:65532 and declares it as a volume.
-Docker copies this ownership into a **fresh named volume** (`transfer-data`):
-no init container or host `chown` is required. Compose also needs no
-proxy-specific labels, external network or secret mount.
-Existing volumes retain their existing contents and ownership;
-an old incorrectly owned volume must be repaired explicitly, not deleted.
-For a host bind mount, create/chown that directory for UID/GID 65532 explicitly
-(map the host UID when using rootless/user-namespace-remapped Docker).
+Ensure the external proxy network exists, then start Compose.
+**No manual creation or ownership changes are needed for `./appdata`.**
 
 ```bash
+docker network inspect docker_global >/dev/null 2>&1 || docker network create docker_global
 docker compose config --quiet
 docker compose up -d
 docker compose logs -f transfer
 ```
 
+Docker creates a missing bind-mount directory as root. The image therefore starts
+the small Go `/container-init` as root: it creates the configured data directory
+if needed, recursively assigns UID/GID 65532 and sets directories to 0700 and
+regular files to 0600. It uses rooted filesystem operations, refuses symlinks,
+hard-linked files and special files, and never follows links while preparing data.
+It then clears supplementary groups, sets GID and UID to 65532 and uses `exec`
+to replace itself with `/app/transfer`. The app is the nonroot PID 1; there is no
+root server, shell or long-running init process.
+
+An explicit nonroot `user:` bypasses mount preparation and preserves that
+identity; in that optional mode, provide a directory already writable by the
+chosen UID. The app still checks writability and reports configuration errors.
+Do not delete data to fix an ownership or unsafe-file startup error.
+Attach your reverse proxy to `docker_global` separately; the example supplies
+no proxy-specific labels and needs no secret mount. Named volumes work with
+the same automatic preparation.
+
 The image is distroless: no shell/curl. Its embedded healthcheck invokes
-`/app/transfer -healthcheck`; health endpoint is `/healthz`. `docker compose ps`
+`/container-init -healthcheck`, which drops privileges without walking or changing
+the running server's data and executes the app's local HTTP probe.
+The health endpoint is `/healthz`. `docker compose ps`
 shows readiness. Missing/wrong passphrases prevent startup before any HTTP listener.
 
 All writable state, including encrypted upload temporary files and SQLite/WAL,
-stays under `/data`; SQLite temporary tables/sorts use memory. The image sets
-`TMPDIR`/`SQLITE_TMPDIR` to `/data`, with `TZ=Europe/Berlin` and embedded timezone
+stays under `/appdata`; SQLite temporary tables/sorts use memory. The image sets
+`TMPDIR`/`SQLITE_TMPDIR` to `/appdata`, with `TZ=Europe/Berlin` and embedded timezone
 data. The app already defaults to port 8080, 5 GiB per file, a 15-minute upload
 read timeout and one-minute cleanup; see the [defaults table](configuration.md).
-No writable root or `/tmp` tmpfs is needed: optional `read_only`, `cap_drop` and
-`no-new-privileges` hardening may be added independently, but is not required
-for normal operation. Keep the example's **40-second stop grace period**:
-the app gives active HTTP requests up to 30 seconds before closing connections,
-then closes the database. Docker's 10-second default could kill that graceful
-shutdown before it completes. Interrupted chunks remain resumable.
+No writable root or `/tmp` tmpfs is needed: optional `read_only` and
+`no-new-privileges` hardening work with the writable data mount. Do not drop
+`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID` or `SETGID` from the default root init; dropping all
+capabilities requires an explicit nonroot `user:` and an already writable mount.
+No `stop_grace_period` override is needed: the app gives
+active HTTP requests up to **five seconds**, then closes remaining connections,
+waits for interrupted upload handlers and closes the database. This leaves
+headroom within Docker's default **ten-second** stop window; the container smoke
+test requires shutdown, including SQLite close, in less than eight seconds.
+Interrupted chunks remain resumable from the last acknowledged offset.
 
 ### Optional passphrase file
 
